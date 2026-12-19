@@ -24,6 +24,8 @@ export type DialogPromptProps = {
   description?: () => JSX.Element
   placeholder?: string
   value?: string
+  /** Mask typed and pasted values as bullets for credentials. */
+  mask?: boolean
   busy?: boolean
   busyText?: string
   actions?: DialogPromptAction[]
@@ -40,15 +42,60 @@ export function DialogPrompt(props: DialogPromptProps) {
   const newDesigns = useNewDesigns()
   const [textareaTarget, setTextareaTarget] = createSignal<TextareaRenderable>()
   let textarea: TextareaRenderable
+  const initial = props.value ?? ""
+  let raw = initial
+  let display = props.mask ? "•".repeat(initial.length) : initial
+  let masking = false
 
   function confirm() {
     if (props.busy) return
-    props.onConfirm?.(textarea.plainText)
+    props.onConfirm?.(props.mask ? raw : textarea.plainText)
+  }
+
+  function maskChange(next: string) {
+    if (!props.mask || !textarea || textarea.isDestroyed || masking) return
+    if (next === display) return
+    const previous = display
+    const cursor = Math.max(0, Math.min(textarea.cursorOffset, next.length))
+    let rawNext: string | undefined
+    if (next.length < previous.length) {
+      const removed = previous.length - next.length
+      if (next === previous.slice(0, cursor) + previous.slice(cursor + removed)) {
+        rawNext = raw.slice(0, cursor) + raw.slice(cursor + removed)
+      }
+    } else if (next.length > previous.length) {
+      const inserted = next.length - previous.length
+      const start = Math.max(0, cursor - inserted)
+      if (next === previous.slice(0, start) + next.slice(start, cursor) + previous.slice(start)) {
+        rawNext = raw.slice(0, start) + next.slice(start, cursor) + raw.slice(start)
+      }
+    }
+    if (rawNext === undefined) {
+      let prefix = 0
+      while (prefix < previous.length && prefix < next.length && previous[prefix] === next[prefix]) prefix += 1
+      let suffix = 0
+      while (
+        suffix < previous.length - prefix &&
+        suffix < next.length - prefix &&
+        previous[previous.length - 1 - suffix] === next[next.length - 1 - suffix]
+      )
+        suffix += 1
+      const inserted = next.slice(prefix, next.length - suffix)
+      rawNext = raw.slice(0, prefix) + inserted + raw.slice(raw.length - suffix)
+    }
+    raw = rawNext
+    display = "•".repeat(raw.length)
+    masking = true
+    textarea.setText(display)
+    textarea.cursorOffset = Math.min(cursor, display.length)
+    masking = false
   }
 
   const handle = {
     setValue(value: string) {
-      textarea.setText(value)
+      raw = value
+      display = props.mask ? "•".repeat(value.length) : value
+      textarea.setText(display)
       textarea.gotoLineEnd()
     },
   }
@@ -164,8 +211,9 @@ export function DialogPrompt(props: DialogPromptProps) {
             textarea = val
             setTextareaTarget(val)
           }}
-          initialValue={props.value}
+          initialValue={display}
           placeholder={props.placeholder ?? "Enter text"}
+          onContentChange={(value) => maskChange(typeof value === "string" ? value : (textarea?.plainText ?? ""))}
           placeholderColor={theme.text.muted}
           textColor={props.busy ? theme.text.formfield.disabled : theme.text.formfield.base}
           focusedTextColor={props.busy ? theme.text.formfield.disabled : theme.text.formfield.base}
