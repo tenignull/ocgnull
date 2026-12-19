@@ -20,6 +20,7 @@ import { messagePrompt } from "./session.shared"
 import { createSubagentTracker, toolCommit, toolFinalPhase, toolNetworkCommit } from "./stream-v2.subagent"
 import { normalizeTool, toolOutputText } from "./tool"
 import { toolDisplayContent } from "../util/tool-display"
+import type { PendingSession } from "../context/program-status"
 import type {
   FooterApi,
   FooterPatch,
@@ -54,6 +55,8 @@ type StreamInput = {
   footer: FooterApi
   onCommit?: (commit: StreamCommit) => void
   onSessionTitle?: (title: string) => void
+  getSessionTitle?: () => string | undefined
+  onProgramStatus?: (sessions: PendingSession[]) => void
   trace?: Trace
   signal?: AbortSignal
   onCatalogRefresh?: (signal?: AbortSignal) => unknown | Promise<unknown>
@@ -146,6 +149,7 @@ type State = {
   toolMessages: Set<string>
   quietText: Map<string, Array<{ partID: string; text: string }>>
   skillMessages: Set<string>
+  runningShells: Map<string, string>
   shellCommands: Map<string, string>
   shellStarted: Set<string>
   shellEnded: Set<string>
@@ -502,6 +506,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     toolMessages: new Set(),
     quietText: new Map(),
     skillMessages: new Set(),
+    runningShells: new Map(),
     shellCommands: new Map(),
     shellStarted: new Set(),
     shellEnded: new Set(),
@@ -556,6 +561,36 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
   })
   controller.signal.addEventListener("abort", () => subagents.close(), { once: true })
 
+  const reportProgramStatus = () => {
+    if (!input.onProgramStatus || state.closed) return
+    const descendant = subagents.snapshot()
+    const blocked = pickBlockerView({
+      permission: state.permissions[0] ?? descendant.permissions[0],
+      form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
+    })
+    const title = input.getSessionTitle?.()
+    if (blocked.type === "permission") {
+      input.onProgramStatus([
+        { id: input.sessionID, title, state: "blocked", kind: "permission", message: "Permission needs input" },
+      ])
+      return
+    }
+    if (blocked.type === "form") {
+      input.onProgramStatus([
+        { id: input.sessionID, title, state: "blocked", kind: "question", message: "Input needs response" },
+      ])
+      return
+    }
+    const busy =
+      state.rootActive ||
+      state.wait !== undefined ||
+      state.shellWait !== undefined ||
+      state.runningShells.size > 0 ||
+      state.pending.size > 0 ||
+      descendant.tabs.some((tab) => tab.status === "running")
+    input.onProgramStatus(busy ? [{ id: input.sessionID, title, state: "working" }] : [])
+  }
+
   // The one "go idle" transition, shared by settlement, terminal events, and the
   // interrupt ack so the flag and the paint cannot drift apart.
   const paintIdle = (status: string) => {
@@ -581,6 +616,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       { footer: input.footer, trace: input.trace },
       { commits, updates: patch ? [{ type: "stream.patch", patch }] : undefined },
     )
+    reportProgramStatus()
   }
 
   let syncedPending: string[] | undefined
@@ -591,6 +627,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     syncedPending = ids
     input.trace?.write("ui.patch", { pending: prompts.length })
     input.footer.event({ type: "queued.prompts", prompts })
+    reportProgramStatus()
   }
 
   const freshImages = (commits: ImageCommit[], render = true) =>
@@ -650,25 +687,29 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       permission: state.permissions[0] ?? descendant.permissions[0],
       form: state.forms[0] ?? descendant.forms[0] ?? state.globalForms[0],
     })
-    if (next.type === "prompt" && state.view.type === "prompt") return
-    if (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id) return
-    state.view = next
-    writeSessionOutput(
-      { footer: input.footer, trace: input.trace },
-      {
-        commits: [],
-        updates: [
-          {
-            type: "stream.patch",
-            patch:
-              next.type === "prompt"
-                ? { phase: state.rootActive ? "running" : "idle", status: blockerStatus(next) }
-                : { status: blockerStatus(next) },
-          },
-          { type: "stream.view", view: next },
-        ],
-      },
-    )
+    const unchanged =
+      (next.type === "prompt" && state.view.type === "prompt") ||
+      (next.type !== "prompt" && state.view.type === next.type && next.request.id === state.view.request.id)
+    if (!unchanged) {
+      state.view = next
+      writeSessionOutput(
+        { footer: input.footer, trace: input.trace },
+        {
+          commits: [],
+          updates: [
+            {
+              type: "stream.patch",
+              patch:
+                next.type === "prompt"
+                  ? { phase: state.rootActive ? "running" : "idle", status: blockerStatus(next) }
+                  : { status: blockerStatus(next) },
+            },
+            { type: "stream.view", view: next },
+          ],
+        },
+      )
+    }
+    reportProgramStatus()
   }
 
   const sourcePending = (key: string) =>
@@ -799,6 +840,8 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       state.shellCommands.set(message.shellID, message.command)
       if (state.shellWait?.messageID === message.id) state.shellWait.id = message.shellID
       const completed = message.time.completed !== undefined
+      if (completed) state.runningShells.delete(message.shellID)
+      else if (!state.shellEnded.has(message.shellID)) state.runningShells.set(message.shellID, message.id)
       if (!render) {
         // Suppressed history: mark settled shells rendered so live redelivery
         // stays silent. A still-running shell stays unmarked and renders in
@@ -985,6 +1028,55 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     return permissions.map((request) => permissionTool(request, state.toolSources))
   }
 
+  const discoverShellStatuses = async (client: OpenCodeClient, signal: AbortSignal) => {
+    const seen = new Set<string>()
+    const statuses = new Map<string, { messageID: string; running: boolean }>()
+    let cursor: string | undefined
+    while (true) {
+      const page = await client.message.list(
+        cursor
+          ? { sessionID: input.sessionID, type: "shell", limit: 200, cursor }
+          : { sessionID: input.sessionID, type: "shell", limit: 200, order: "desc" },
+        { signal },
+      )
+      for (const message of page.data) {
+        if (message.type !== "shell" || seen.has(message.shellID)) continue
+        seen.add(message.shellID)
+        statuses.set(message.shellID, {
+          messageID: message.id,
+          running: message.time.completed === undefined,
+        })
+      }
+      if (page.data.length < 200 || !page.cursor.next) return statuses
+      cursor = page.cursor.next
+    }
+  }
+  const applyShellStatuses = (statuses: Map<string, { messageID: string; running: boolean }>) => {
+    for (const [shellID, status] of statuses) {
+      if (status.running && !state.shellEnded.has(shellID)) state.runningShells.set(shellID, status.messageID)
+      else if (!status.running) state.runningShells.delete(shellID)
+    }
+    reportProgramStatus()
+  }
+  const reconcileShells = async (attempt: Attempt) => {
+    let failures = 0
+    while (current(attempt)) {
+      try {
+        const statuses = await discoverShellStatuses(attempt.client, attempt.signal)
+        if (!current(attempt)) return
+        applyShellStatuses(statuses)
+        return
+      } catch {
+        if (!current(attempt)) return
+        if (failures > 0) {
+          await wait(Math.min(100 * 2 ** (failures - 1), 5000), attempt.signal)
+          if (!current(attempt)) return
+        }
+        failures += 1
+      }
+    }
+  }
+
   const hydrate = async (attempt: Attempt, next: { render: boolean; reconnect?: boolean }) => {
     const client = attempt.client
     const options = { signal: attempt.signal }
@@ -1014,6 +1106,16 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     state.permissions = permissions
     pruneToolSources()
     for (const message of projected) renderMessage(message, next.render)
+    if (!next.reconnect) {
+      // Discover live shells independently of the displayed replay window before reporting idle.
+      try {
+        const statuses = await discoverShellStatuses(client, attempt.signal)
+        if (!current(attempt)) return
+        applyShellStatuses(statuses)
+      } catch {
+        if (current(attempt)) void reconcileShells(attempt)
+      }
+    }
     state.permissions = await resolvePermissionSources(client, permissions, attempt)
     if (!current(attempt)) return
     pruneToolSources()
@@ -1037,6 +1139,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     })
     if (!state.rootActive && !next.reconnect) await input.footer.idle()
     if (!current(attempt)) return
+    if (next.reconnect) void reconcileShells(attempt)
   }
 
   const apply = (attempt: Attempt, event: RunV2Event) => {
@@ -1071,6 +1174,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     subagents.main(client, event, attempt.signal)
     if (event.type === "session.renamed") {
       input.onSessionTitle?.(event.data.title)
+      reportProgramStatus()
       return
     }
     if (event.type === "session.inbox.enqueued") {
@@ -1164,6 +1268,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       if (wait?.eventID === event.id) wait.id = event.data.shell.id
       if (state.shellStarted.has(event.data.shell.id)) return
       state.shellStarted.add(event.data.shell.id)
+      state.runningShells.set(event.data.shell.id, messageIDFromEvent(event.id))
       write(
         [
           shellCommit(event.data.shell.id, event.data.shell.command, {
@@ -1180,6 +1285,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       return
     }
     if (event.type === "session.shell.ended") {
+      state.runningShells.delete(event.data.shell.id)
       const command = state.shellCommands.get(event.data.shell.id) ?? event.data.shell.command
       const commits: StreamCommit[] = []
       if (!state.shellStarted.has(event.data.shell.id)) {
@@ -1627,6 +1733,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     } finally {
       next.signal?.removeEventListener("abort", onAbort)
       if (state.shellWait === active) state.shellWait = undefined
+      reportProgramStatus()
     }
   }
 
@@ -1648,6 +1755,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
       failureRendered: false,
     }
     state.wait = active
+    reportProgramStatus()
     const interrupt = () => {
       active.interrupted = true
       void sdk.session.interrupt({ sessionID: input.sessionID, resume: true }).catch(() => {})
@@ -1674,6 +1782,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     } finally {
       next.signal?.removeEventListener("abort", interrupt)
       if (state.wait === active) state.wait = undefined
+      reportProgramStatus()
     }
   }
 
@@ -1916,6 +2025,7 @@ export async function createSessionTransport(input: StreamInput): Promise<Sessio
     close() {
       if (!closing) {
         state.closed = true
+        input.onProgramStatus?.([])
         generation++
         offFooterClose()
         controller.abort()

@@ -14,6 +14,7 @@ import {
   type ToolContent,
 } from "@opencode/client/promise"
 import { createSessionTransport } from "../../src/mini/stream-v2.transport"
+import type { PendingSession } from "../../src/context/program-status"
 import { runPromptQueue } from "../../src/mini/runtime.queue"
 import { entryBody } from "../../src/mini/entry.body"
 import type { StreamCommit } from "../../src/mini/types"
@@ -548,6 +549,418 @@ describe("V2 mini transport", () => {
       { text: "", phase: "final", messageID: "msg_compaction" },
     ])
     await transport.close()
+  })
+
+  test("reports working, blocked, and idle program status", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({
+      streams: [events],
+      active: () => ({ ses_1: { type: "running" } }),
+      messages: { ses_1: [] },
+    })
+    const ui = footer()
+    const updates: PendingSession[][] = []
+    let title = "Initial"
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: ui.api,
+      getSessionTitle: () => title,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+
+    expect(updates.at(-1)).toEqual([{ id: "ses_1", title: "Initial", state: "working" }])
+
+    events.push({
+      id: "evt_permission",
+      created: 0,
+      type: "permission.asked",
+      data: { id: "per_1", sessionID: "ses_1", action: "read", resources: ["/tmp/file"] },
+    })
+    while (updates.at(-1)?.[0]?.state !== "blocked") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([
+      {
+        id: "ses_1",
+        title: "Initial",
+        state: "blocked",
+        kind: "permission",
+        message: "Permission needs input",
+      },
+    ])
+
+    events.push({
+      id: "evt_permission_replied",
+      created: 0,
+      type: "permission.replied",
+      data: { sessionID: "ses_1", requestID: "per_1", reply: "once" },
+    })
+    while (updates.at(-1)?.[0]?.state !== "working") await Bun.sleep(0)
+
+    title = "Renamed"
+    events.push({
+      id: "evt_renamed",
+      created: 1,
+      type: "session.renamed",
+      durable: durable("ses_1", 1),
+      data: { sessionID: "ses_1", title: "Renamed" },
+    })
+    while (updates.at(-1)?.[0]?.title !== "Renamed") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([{ id: "ses_1", title: "Renamed", state: "working" }])
+
+    events.push({
+      id: "evt_form_created",
+      created: 2,
+      type: "form.created",
+      data: { form: eventForm(form("frm_1", "ses_1")) },
+    })
+    while (updates.at(-1)?.[0]?.state !== "blocked") await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([
+      {
+        id: "ses_1",
+        title: "Renamed",
+        state: "blocked",
+        kind: "question",
+        message: "Input needs response",
+      },
+    ])
+
+    events.push({
+      id: "evt_form_replied",
+      created: 3,
+      type: "form.replied",
+      data: { sessionID: "ses_1", id: "frm_1", answer: { value: "yes" } },
+    })
+    while (updates.at(-1)?.[0]?.state !== "working") await Bun.sleep(0)
+
+    events.push({
+      id: "evt_settled",
+      created: 4,
+      type: "session.execution.succeeded",
+      durable: durable("ses_1", 2),
+      data: { sessionID: "ses_1" },
+    })
+    while ((updates.at(-1) ?? []).length > 0) await Bun.sleep(0)
+    expect(updates.at(-1)).toEqual([])
+    await transport.close()
+  })
+
+  test("reports a shell started by another client as working until it ends", async () => {
+    const events = feed()
+    events.push(connected())
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: sdk({ streams: [events] }),
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    const shell = {
+      id: "sh_external",
+      command: "ls",
+      cwd: "/tmp",
+      shell: "/bin/sh",
+      file: "/tmp/opencode-shell",
+      metadata: {},
+    }
+    try {
+      expect(updates.at(-1)).toEqual([])
+      events.push({
+        id: "evt_shell_start",
+        created: 1,
+        type: "session.shell.started",
+        durable: durable("ses_1", 1),
+        data: { sessionID: "ses_1", shell: { ...shell, status: "running", time: { started: 1 } } },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+
+      events.push({
+        id: "evt_shell_end",
+        created: 2,
+        type: "session.shell.ended",
+        durable: durable("ses_1", 2),
+        data: {
+          sessionID: "ses_1",
+          shell: { ...shell, status: "exited", exit: 0, time: { started: 1, completed: 2 } },
+          output: { output: "", cursor: 0, size: 0, truncated: false },
+        },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual([])
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test.each([true, false])(
+    "reconciles a tracked shell beyond the reconnect replay limit (completed=%s)",
+    async (completed) => {
+      const first = feed()
+      const second = feed()
+      first.push(connected("evt_connected_1"))
+      second.push(connected("evt_connected_2"))
+      const renamed = defer()
+      const client = sdk({ streams: [first, second] })
+      const olderShell = { id: "msg_older", type: "shell", shellID: "sh_older", command: "ls" } as const
+      const shellList = spyOn(client.message, "list").mockImplementation((request) =>
+        ok({
+          data: request.type === "shell" ? [ completed ? { ...olderShell, status: "exited" as const, exit: 0, time: { created: 1, completed: 2 } } : { ...olderShell, status: "running" as const, time: { created: 1 } } ] : [
+            {
+              id: "msg_newer",
+              type: "user",
+              text: "newer message",
+              files: [],
+              agents: [],
+              time: { created: 3 },
+            },
+          ],
+          cursor: {},
+        }),
+      )
+      const updates: PendingSession[][] = []
+      const working = [{ id: "ses_1", title: undefined, state: "working" }] satisfies PendingSession[]
+      const transport = await createSessionTransport({
+        sdk: client,
+        sessionID: "ses_1",
+        thinking: false,
+        replayLimit: 1,
+        footer: footer().api,
+        onProgramStatus: (sessions) => updates.push(sessions),
+        onSessionTitle: () => renamed.resolve(),
+      })
+      try {
+        first.push({
+          id: "evt_older",
+          created: 1,
+          type: "session.shell.started",
+          durable: durable("ses_1", 1),
+          data: {
+            sessionID: "ses_1",
+            shell: {
+              id: "sh_older",
+              command: "ls",
+              cwd: "/tmp",
+              shell: "/bin/sh",
+              file: "/tmp/opencode-shell",
+              metadata: {},
+              status: "running",
+              time: { started: 1 },
+            },
+          },
+        })
+        await Bun.sleep(0)
+        expect(updates.at(-1)).toEqual(working)
+        first.close()
+        second.push({
+          id: "evt_renamed",
+          created: 4,
+          type: "session.renamed",
+          durable: durable("ses_1", 2),
+          data: { sessionID: "ses_1", title: "Reconnected" },
+        })
+        await renamed.promise
+
+        const expected = completed ? [] : working
+        for (let attempt = 0; attempt < 1000; attempt++) {
+          if (JSON.stringify(updates.at(-1)) === JSON.stringify(expected)) break
+          await Bun.sleep(0)
+        }
+        expect(updates.at(-1)).toEqual(expected)
+        expect(shellList).toHaveBeenCalledWith(
+          { sessionID: "ses_1", type: "shell", limit: 200, order: "desc" },
+          { signal: expect.any(AbortSignal) },
+        )
+      } finally {
+        await transport.close()
+      }
+    },
+  )
+
+  test("attaching reports working for an older running shell beyond the display replay limit", async () => {
+    const events = feed()
+    events.push(connected())
+    const client = sdk({ streams: [events] })
+    const runningShell = {
+      id: "msg_old_shell",
+      type: "shell",
+      shellID: "sh_old_running",
+      command: "sleep 30",
+      status: "running",
+      time: { created: 1 },
+    } as const
+    const completedShell = {
+      id: "msg_new_shell",
+      type: "shell",
+      shellID: "sh_new_completed",
+      command: "true",
+      status: "exited",
+      exit: 0,
+      time: { created: 2, completed: 3 },
+    } as const
+    spyOn(client.message, "list").mockImplementation((request) =>
+      ok({
+        data:
+          request.type === "shell"
+            ? [completedShell, runningShell]
+            : [
+                {
+                  id: "msg_newer",
+                  type: "user",
+                  text: "newer message",
+                  files: [],
+                  agents: [],
+                  time: { created: 4 },
+                },
+              ],
+        cursor: {},
+      }),
+    )
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      replayLimit: 1,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    try {
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test("retries a failed reconnect shell reconciliation without blocking the live stream", async () => {
+    const first = feed()
+    const second = feed()
+    first.push(connected("evt_connected_1"))
+    second.push(connected("evt_connected_2"))
+    const renamed = defer()
+    const client = sdk({ streams: [first, second] })
+    const shell = {
+      id: "msg_reconcile_shell",
+      type: "shell",
+      shellID: "sh_reconcile",
+      command: "sleep 30",
+      status: "running",
+      time: { created: 1 },
+    } as const
+    let failing = false
+    let failures = 0
+    spyOn(client.message, "list").mockImplementation((request) => {
+      if (request.type !== "shell")
+        return ok({
+          data: [
+            {
+              id: "msg_newer",
+              type: "user",
+              text: "newer message",
+              files: [],
+              agents: [],
+              time: { created: 3 },
+            },
+          ],
+          cursor: {},
+        })
+      if (failing) {
+        failing = false
+        failures += 1
+        return Promise.reject(new Error("transient shell lookup failure"))
+      }
+      return ok({
+        data: [{ ...shell, status: "exited" as const, exit: 0, time: { created: 1, completed: 2 } }],
+        cursor: {},
+      })
+    })
+    const updates: PendingSession[][] = []
+    const working = [{ id: "ses_1", title: undefined, state: "working" }] satisfies PendingSession[]
+    const transport = await createSessionTransport({
+      sdk: client,
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+      onSessionTitle: () => renamed.resolve(),
+    })
+    try {
+      first.push({
+        id: "evt_shell_started",
+        created: 1,
+        type: "session.shell.started",
+        durable: durable("ses_1", 1),
+        data: {
+          sessionID: "ses_1",
+          shell: {
+            id: "sh_reconcile",
+            command: "sleep 30",
+            cwd: "/tmp",
+            shell: "/bin/sh",
+            file: "/tmp/opencode-shell",
+            metadata: {},
+            status: "running",
+            time: { started: 1 },
+          },
+        },
+      })
+      await Bun.sleep(0)
+      expect(updates.at(-1)).toEqual(working)
+      failing = true
+      first.close()
+      second.push({
+        id: "evt_renamed",
+        created: 4,
+        type: "session.renamed",
+        durable: durable("ses_1", 2),
+        data: { sessionID: "ses_1", title: "Reconnected" },
+      })
+      await renamed.promise
+      for (let attempt = 0; attempt < 1000; attempt++) {
+        if (updates.at(-1)?.length === 0) break
+        await Bun.sleep(0)
+      }
+      expect(failures).toBeGreaterThanOrEqual(1)
+      expect(updates.at(-1)).toEqual([])
+    } finally {
+      await transport.close()
+    }
+  })
+
+  test("attaching to a running shell reports working and closing publishes a fresh reset", async () => {
+    const events = feed()
+    events.push(connected())
+    const updates: PendingSession[][] = []
+    const transport = await createSessionTransport({
+      sdk: sdk({
+        streams: [events],
+        messages: {
+          ses_1: [
+            {
+              id: "msg_shell",
+              type: "shell",
+              shellID: "sh_external",
+              status: "running",
+              command: "ls",
+              time: { created: 1 },
+            },
+          ],
+        },
+      }),
+      sessionID: "ses_1",
+      thinking: false,
+      footer: footer().api,
+      onProgramStatus: (sessions) => updates.push(sessions),
+    })
+    const beforeClose = updates.length
+    try {
+      expect(updates.at(-1)).toEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    } finally {
+      await transport.close()
+    }
+    expect(updates.slice(beforeClose)).toEqual([[]])
   })
 
   test("reports session title changes", async () => {
@@ -3080,11 +3493,13 @@ describe("V2 mini transport", () => {
     events.push(connected())
     const client = sdk({ streams: [events] })
     const ui = footer()
+    const statusUpdates: PendingSession[][] = []
     const transport = await createSessionTransport({
       sdk: client,
       sessionID: "ses_1",
       thinking: false,
       footer: ui.api,
+      onProgramStatus: (sessions) => statusUpdates.push(sessions),
     })
     let request: Parameters<OpenCodeClient["session"]["shell"]>[0] | undefined
     spyOn(client.session, "shell").mockImplementation((input) => {
@@ -3155,6 +3570,8 @@ describe("V2 mini transport", () => {
       },
     ])
     expect(ui.events).toContainEqual({ type: "stream.patch", patch: { phase: "running", status: "running shell" } })
+    expect(statusUpdates).toContainEqual([{ id: "ses_1", title: undefined, state: "working" }])
+    expect(statusUpdates.at(-1)).toEqual([])
     await transport.close()
   })
 
@@ -4799,6 +5216,7 @@ describe("V2 mini transport", () => {
       { sessionID: "ses_1", limit: 2, order: "desc" },
       { sessionID: "ses_1", limit: 1, cursor: "2" },
       { sessionID: "ses_1", limit: 1, cursor: "3" },
+      { sessionID: "ses_1", type: "shell", limit: 200, order: "desc" },
     ])
     await transport.close()
   })
